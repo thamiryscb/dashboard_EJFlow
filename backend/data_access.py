@@ -6,6 +6,11 @@ import os
 import re
 import pandas as pd
 
+try:
+    from backend.perfil_strategy import PerfilStrategyFactory
+except ImportError:
+    from perfil_strategy import PerfilStrategyFactory
+
 TABLES = ('empresas', 'clientes', 'projetos', 'membros', 'demanda', 'sprints', 'tarefas')
 OPTIONAL_TABLES = {
     'membro_projeto': ['id_projeto', 'id_membro'],
@@ -306,69 +311,8 @@ def qualidade_cliente(d):
 
 def filtrar_dados_por_usuario(d: dict[str, pd.DataFrame], usuario: dict | None) -> dict[str, pd.DataFrame]:
     """Restringe todas as tabelas normalizadas de acordo com o perfil do usuário autenticado."""
-    filtered = {k: v.copy() for k, v in d.items()}
-    if usuario is None or usuario.get('tipo') == 'admin':
-        return filtered
-
-    tipo = usuario.get('tipo')
-    uid = usuario.get('id')
-    mp = filtered.get('membro_projeto', pd.DataFrame(columns=['id_projeto', 'id_membro']))
-    filtered['admins'] = filtered['admins'].iloc[0:0].copy() if 'admins' in filtered else pd.DataFrame(columns=['id', 'nome', 'email', 'senha'])
-
-    if tipo == 'chefe':
-        emp_id = usuario.get('id_empresa')
-        filtered['empresas'] = filtered['empresas'][filtered['empresas']['id'] == emp_id].copy()
-        filtered['projetos'] = filtered['projetos'][filtered['projetos']['id_empresa'] == emp_id].copy()
-        p_ids = filtered['projetos']['id'].dropna().tolist()
-        filtered['membros'] = filtered['membros'][filtered['membros']['id_empresa'] == emp_id].copy()
-        filtered['sprints'] = filtered['sprints'][filtered['sprints']['id_projeto'].isin(p_ids)].copy()
-        filtered['tarefas'] = filtered['tarefas'][filtered['tarefas']['id_projeto'].isin(p_ids)].copy()
-        filtered['demanda'] = filtered['demanda'][filtered['demanda']['id_projeto'].isin(p_ids)].copy()
-        cli_ids = set(filtered['demanda']['id_cliente'].dropna().tolist())
-        if 'id_empresa' in filtered['clientes'].columns:
-            mask_cli = (filtered['clientes']['id_empresa'] == emp_id) | (filtered['clientes']['id'].isin(cli_ids))
-            filtered['clientes'] = filtered['clientes'][mask_cli].copy()
-        else:
-            filtered['clientes'] = filtered['clientes'][filtered['clientes']['id'].isin(cli_ids)].copy()
-        filtered['membro_projeto'] = mp[mp['id_projeto'].isin(p_ids)].copy()
-        return filtered
-
-    if tipo == 'membro':
-        emp_id = usuario.get('id_empresa')
-        filtered['empresas'] = filtered['empresas'][filtered['empresas']['id'] == emp_id].copy()
-        proj_emp = filtered['projetos'][filtered['projetos']['id_empresa'] == emp_id].copy()
-        proj_emp_ids = proj_emp['id'].dropna().tolist()
-        mp_m = mp[(mp['id_membro'] == uid) & (mp['id_projeto'].isin(proj_emp_ids))].copy()
-        tasks_m = filtered['tarefas'][
-            (filtered['tarefas']['id_membro'] == uid) & (filtered['tarefas']['id_projeto'].isin(proj_emp_ids))
-        ].copy()
-        p_ids = sorted(set(mp_m['id_projeto'].dropna().tolist()) | set(tasks_m['id_projeto'].dropna().tolist()))
-        filtered['projetos'] = proj_emp[proj_emp['id'].isin(p_ids)].copy()
-        filtered['sprints'] = filtered['sprints'][filtered['sprints']['id_projeto'].isin(p_ids)].copy()
-        filtered['tarefas'] = tasks_m
-        filtered['membros'] = filtered['membros'][
-            (filtered['membros']['id'] == uid) & (filtered['membros']['id_empresa'] == emp_id)
-        ].copy()
-        filtered['membro_projeto'] = mp_m
-        filtered['demanda'] = filtered['demanda'].iloc[0:0].copy()
-        filtered['clientes'] = filtered['clientes'].iloc[0:0].copy()
-        return filtered
-
-    if tipo == 'cliente':
-        demanda_c = filtered['demanda'][filtered['demanda']['id_cliente'] == uid].copy()
-        p_ids = demanda_c['id_projeto'].dropna().unique().tolist()
-        filtered['demanda'] = demanda_c
-        filtered['projetos'] = filtered['projetos'][filtered['projetos']['id'].isin(p_ids)].copy()
-        c_ids = filtered['projetos']['id_empresa'].dropna().unique().tolist()
-        filtered['empresas'] = filtered['empresas'][filtered['empresas']['id'].isin(c_ids)].copy()
-        filtered['sprints'] = filtered['sprints'][filtered['sprints']['id_projeto'].isin(p_ids)].copy()
-        filtered['tarefas'] = filtered['tarefas'][filtered['tarefas']['id_projeto'].isin(p_ids)].copy()
-        filtered['clientes'] = filtered['clientes'][filtered['clientes']['id'] == uid].copy()
-        filtered['membros'] = filtered['membros'].iloc[0:0].copy()
-        filtered['membro_projeto'] = mp.iloc[0:0].copy()
-        return filtered
-
-    return filtered
+    strategy = PerfilStrategyFactory.criar_para_usuario(usuario)
+    return strategy.filtrar_dados(d, usuario)
 
 
 # ==========================================
@@ -879,13 +823,10 @@ def autenticar_usuario(config, email, senha):
 
 
 def _tabela_por_tipo_usuario(tipo_usuario: str) -> str | None:
-    if tipo_usuario == 'admin':
-        return 'admins'
-    if tipo_usuario in ('membro', 'chefe'):
-        return 'membros'
-    if tipo_usuario == 'cliente':
-        return 'clientes'
-    return None
+    try:
+        return PerfilStrategyFactory.criar(tipo_usuario).tabela_usuario
+    except ValueError:
+        return None
 
 
 def definir_senha_usuario(config, tipo_usuario, id_usuario, nova_senha):

@@ -21,8 +21,18 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field
 
 try:
     from backend import data_access as da
+    from backend.perfil_strategy import (
+        AcessoNegadoPerfilError,
+        PerfilStrategy,
+        PerfilStrategyFactory,
+    )
 except ImportError:
     import data_access as da
+    from perfil_strategy import (
+        AcessoNegadoPerfilError,
+        PerfilStrategy,
+        PerfilStrategyFactory,
+    )
 
 
 EstadoTarefa = Literal['nao_iniciada', 'em_andamento', 'concluida']
@@ -421,53 +431,28 @@ def _validar_mesma_empresa(db: Any, id_projeto: int, id_membro: int) -> None:
         )
 
 
+def _validar_acesso_recurso(strategy: PerfilStrategy, recurso: str, *, detalhado: bool = False) -> None:
+    try:
+        strategy.validar_acesso_recurso(recurso, detalhado=detalhado)
+    except AcessoNegadoPerfilError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
 def _escopo_usuario(db: Any, user: dict[str, Any]) -> dict[str, set[int]]:
-    tipo = user.get('tipo')
-    uid = int(user['id'])
-    if tipo == 'membro':
-        emp_id = int(user.get('id_empresa') or -1)
-        projetos_emp = {int(p['id']) for p in da.listar_projetos(db, id_empresa=emp_id)}
-        mp_proj = {
-            int(r['id_projeto'])
-            for r in da.listar_membro_projeto(db, id_membro=uid)
-            if int(r['id_projeto']) in projetos_emp
-        }
-        tasks_m = [
-            t for t in da.listar_tarefas(db)
-            if t.get('id_membro') is not None and int(t['id_membro']) == uid and int(t['id_projeto']) in projetos_emp
-        ]
-        task_proj = {int(t['id_projeto']) for t in tasks_m}
-        return {
-            'company_ids': {emp_id} if emp_id >= 0 else set(),
-            'project_ids': mp_proj | task_proj,
-            'task_ids': {int(t['id']) for t in tasks_m},
-        }
-    if tipo == 'chefe':
-        emp_id = int(user.get('id_empresa') or -1)
-        projetos_emp = {int(p['id']) for p in da.listar_projetos(db, id_empresa=emp_id)}
-        return {'company_ids': {emp_id} if emp_id >= 0 else set(), 'project_ids': projetos_emp, 'task_ids': set()}
-    if tipo == 'cliente':
-        demandas = da.listar_demandas(db, id_cliente=uid)
-        p_ids = {int(d['id_projeto']) for d in demandas}
-        c_ids = {int(p['id_empresa']) for p in da.listar_projetos(db) if int(p['id']) in p_ids}
-        return {'company_ids': c_ids, 'project_ids': p_ids, 'task_ids': set()}
-    return {'company_ids': set(), 'project_ids': set(), 'task_ids': set()}
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    return strategy.obter_escopo(db, user, da)
 
 
 def _verificar_usuario_existente(db: Any, tipo_usuario: TipoUsuario, usuario_id: int) -> dict[str, Any]:
-    if tipo_usuario == 'admin':
-        registro = da.obter_admin(db, usuario_id)
-        label = 'Administrador'
-    elif tipo_usuario in ('membro', 'chefe'):
-        registro = da.obter_membro(db, usuario_id)
-        label = 'Membro'
-    else:
-        registro = da.obter_cliente(db, usuario_id)
-        label = 'Cliente'
+    try:
+        strategy = PerfilStrategyFactory.criar(tipo_usuario)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    registro = strategy.obter_registro(db, usuario_id, da)
     if registro is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f'{label} {usuario_id} não encontrado.',
+            detail=f'{strategy.label_usuario} {usuario_id} não encontrado.',
         )
     return registro
 
@@ -553,9 +538,10 @@ def listar_empresas(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
     empresas = da.listar_empresas(db)
-    if user and user.get('tipo') != 'admin':
-        c_ids = _escopo_usuario(db, user)['company_ids']
+    if user and not strategy.acesso_irrestrito:
+        c_ids = strategy.obter_escopo(db, user, da)['company_ids']
         empresas = [e for e in empresas if int(e['id']) in c_ids]
     return empresas
 
@@ -566,8 +552,9 @@ def obter_empresa(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') != 'admin':
-        if int(empresa_id) not in _escopo_usuario(db, user)['company_ids']:
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    if user and not strategy.acesso_irrestrito:
+        if int(empresa_id) not in strategy.obter_escopo(db, user, da)['company_ids']:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a esta empresa.')
     empresa = da.obter_empresa(db, empresa_id)
     if empresa is None:
@@ -581,16 +568,14 @@ def listar_projetos(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
     projetos = da.listar_projetos(db, id_empresa=id_empresa)
-    tipo = user.get('tipo') if user else None
-    if user and tipo != 'admin':
-        escopo = _escopo_usuario(db, user)
+    if user and not strategy.acesso_irrestrito:
+        escopo = strategy.obter_escopo(db, user, da)
         projetos = [p for p in projetos if int(p['id']) in escopo['project_ids']]
-    if tipo == 'membro':
+    if not strategy.expor_clientes_em_projetos:
         return [{**p, 'clientes': []} for p in projetos]
-    demandas = da.listar_demandas(db)
-    if tipo == 'cliente':
-        demandas = [d for d in demandas if int(d['id_cliente']) == int(user['id'])]
+    demandas = strategy.filtrar_demandas_do_projeto(user, da.listar_demandas(db))
     clientes_por_projeto: dict[int, list[int]] = {}
     for d in demandas:
         clientes_por_projeto.setdefault(d['id_projeto'], []).append(d['id_cliente'])
@@ -603,18 +588,16 @@ def obter_projeto(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    tipo = user.get('tipo') if user else None
-    if user and tipo != 'admin':
-        if int(projeto_id) not in _escopo_usuario(db, user)['project_ids']:
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    if user and not strategy.acesso_irrestrito:
+        if int(projeto_id) not in strategy.obter_escopo(db, user, da)['project_ids']:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a este projeto.')
     projeto = da.obter_projeto(db, projeto_id)
     if projeto is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f'Projeto {projeto_id} não encontrado.')
-    if tipo == 'membro':
+    if not strategy.expor_clientes_em_projetos:
         return {**projeto, 'clientes': []}
-    demandas = da.listar_demandas(db, id_projeto=projeto_id)
-    if tipo == 'cliente':
-        demandas = [d for d in demandas if int(d['id_cliente']) == int(user['id'])]
+    demandas = strategy.filtrar_demandas_do_projeto(user, da.listar_demandas(db, id_projeto=projeto_id))
     return {**projeto, 'clientes': [d['id_cliente'] for d in demandas]}
 
 
@@ -623,16 +606,11 @@ def listar_clientes(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') == 'membro':
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Membros não possuem acesso à lista de clientes.')
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    _validar_acesso_recurso(strategy, 'clientes')
     clientes = da.listar_clientes(db)
-    if user and user.get('tipo') == 'cliente':
-        return [c for c in clientes if int(c['id']) == int(user['id'])]
-    if user and user.get('tipo') == 'chefe':
-        emp_id = int(user.get('id_empresa') or -1)
-        p_ids = _escopo_usuario(db, user)['project_ids']
-        cli_dem = {int(d['id_cliente']) for d in da.listar_demandas(db) if int(d['id_projeto']) in p_ids}
-        return [c for c in clientes if c.get('id_empresa') == emp_id or int(c['id']) in cli_dem]
+    if user:
+        return strategy.filtrar_clientes(db, user, clientes, da)
     return clientes
 
 
@@ -642,19 +620,15 @@ def obter_cliente(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') == 'membro':
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Membros não possuem acesso a dados de clientes.')
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    _validar_acesso_recurso(strategy, 'clientes', detalhado=True)
     if user and user.get('tipo') == 'cliente' and int(cliente_id) != int(user['id']):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a este cliente.')
     cliente = da.obter_cliente(db, cliente_id)
     if cliente is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f'Cliente {cliente_id} não encontrado.')
-    if user and user.get('tipo') == 'chefe':
-        emp_id = int(user.get('id_empresa') or -1)
-        p_ids = _escopo_usuario(db, user)['project_ids']
-        cli_dem = {int(d['id_cliente']) for d in da.listar_demandas(db) if int(d['id_projeto']) in p_ids}
-        if cliente.get('id_empresa') != emp_id and int(cliente['id']) not in cli_dem:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a este cliente.')
+    if user and not strategy.acesso_irrestrito and not strategy.filtrar_clientes(db, user, [cliente], da):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a este cliente.')
     return cliente
 
 
@@ -664,14 +638,11 @@ def obter_membros(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') == 'cliente':
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Clientes não possuem acesso à lista de membros.')
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    _validar_acesso_recurso(strategy, 'membros')
     membros = da.listar_membros(db, id_empresa=id_empresa)
-    if user and user.get('tipo') == 'membro':
-        return [m for m in membros if int(m['id']) == int(user['id']) and int(m['id_empresa']) == int(user.get('id_empresa') or -1)]
-    if user and user.get('tipo') == 'chefe':
-        emp_id = int(user.get('id_empresa') or -1)
-        return [m for m in membros if int(m['id_empresa']) == emp_id]
+    if user:
+        return strategy.filtrar_membros(db, user, membros, da)
     return membros
 
 
@@ -681,14 +652,14 @@ def obter_membro(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') == 'cliente':
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Clientes não possuem acesso a dados de membros.')
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    _validar_acesso_recurso(strategy, 'membros', detalhado=True)
     if user and user.get('tipo') == 'membro' and int(membros_id) != int(user['id']):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a outros membros.')
     membro = da.obter_membro(db, membros_id)
     if membro is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f'Membro {membros_id} não encontrado.')
-    if user and user.get('tipo') in ('chefe', 'membro') and int(membro['id_empresa']) != int(user.get('id_empresa') or -1):
+    if user and not strategy.acesso_irrestrito and not strategy.filtrar_membros(db, user, [membro], da):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a este membro.')
     return membro
 
@@ -698,9 +669,10 @@ def listar_sprints(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
     sprints = da.listar_sprints(db)
-    if user and user.get('tipo') != 'admin':
-        p_ids = _escopo_usuario(db, user)['project_ids']
+    if user and not strategy.acesso_irrestrito:
+        p_ids = strategy.obter_escopo(db, user, da)['project_ids']
         sprints = [s for s in sprints if int(s['id_projeto']) in p_ids]
     return sprints
 
@@ -711,8 +683,9 @@ def obter_sprint(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') != 'admin':
-        if int(projeto_id) not in _escopo_usuario(db, user)['project_ids']:
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    if user and not strategy.acesso_irrestrito:
+        if int(projeto_id) not in strategy.obter_escopo(db, user, da)['project_ids']:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado às sprints deste projeto.')
     return da.listar_sprints(db, id_projeto=projeto_id)
 
@@ -725,15 +698,11 @@ def listar_tarefas(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') == 'cliente':
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Clientes possuem acesso apenas a índices qualitativos.')
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    _validar_acesso_recurso(strategy, 'tarefas')
     tarefas = da.listar_tarefas(db, id_projeto=id_projeto, id_sprint=id_sprint, estado=estado)
-    if user and user.get('tipo') == 'membro':
-        t_ids = _escopo_usuario(db, user)['task_ids']
-        return [t for t in tarefas if int(t['id']) in t_ids]
-    if user and user.get('tipo') == 'chefe':
-        p_ids = _escopo_usuario(db, user)['project_ids']
-        return [t for t in tarefas if int(t['id_projeto']) in p_ids]
+    if user:
+        return strategy.filtrar_tarefas(db, user, tarefas, da)
     return tarefas
 
 
@@ -743,17 +712,13 @@ def obter_tarefa(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') == 'cliente':
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Clientes possuem acesso apenas a índices qualitativos.')
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    _validar_acesso_recurso(strategy, 'tarefas', detalhado=True)
     tarefa = da.obter_tarefa(db, tarefa_id)
     if tarefa is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f'Tarefa {tarefa_id} não encontrada.')
-    if user and user.get('tipo') == 'membro':
-        if int(tarefa['id']) not in _escopo_usuario(db, user)['task_ids']:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a esta tarefa.')
-    elif user and user.get('tipo') == 'chefe':
-        if int(tarefa['id_projeto']) not in _escopo_usuario(db, user)['project_ids']:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a esta tarefa.')
+    if user and not strategy.acesso_irrestrito and not strategy.pode_acessar_tarefa(db, user, tarefa, da):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Acesso negado a esta tarefa.')
     return tarefa
 
 
@@ -764,14 +729,11 @@ def listar_demandas(
     db=Depends(get_db),
     user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ):
-    if user and user.get('tipo') == 'membro':
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Membros não possuem acesso à tabela de demandas.')
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    _validar_acesso_recurso(strategy, 'demandas')
     demandas = da.listar_demandas(db, id_projeto=id_projeto, id_cliente=id_cliente)
-    if user and user.get('tipo') == 'cliente':
-        return [d for d in demandas if int(d['id_cliente']) == int(user['id'])]
-    if user and user.get('tipo') == 'chefe':
-        p_ids = _escopo_usuario(db, user)['project_ids']
-        return [d for d in demandas if int(d['id_projeto']) in p_ids]
+    if user:
+        return strategy.filtrar_demandas(db, user, demandas, da)
     return demandas
 
 
@@ -847,7 +809,8 @@ def obter_qualidade_dados(
 ):
     raw, _, _ = da.fetch_all(db)
     normalized = da.filtrar_dados_por_usuario(da.normalize(raw), user)
-    checks = da.qualidade_cliente(normalized) if user and user.get('tipo') == 'cliente' else da.data_quality(normalized)
+    strategy = PerfilStrategyFactory.criar_para_usuario(user)
+    checks = strategy.executar_auditoria(normalized, da)
     return [QualidadeItem(verificacao=nome, ocorrencias=qtd) for nome, qtd in checks]
 
 
