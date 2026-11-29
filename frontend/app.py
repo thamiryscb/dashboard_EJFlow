@@ -410,10 +410,9 @@ def _render_form_estado_tarefa_membro(tarefas_df: pd.DataFrame, form_key: str) -
                 f"[{x}] {tarefas_df.loc[tarefas_df['id'] == x, 'descricao'].values[0][:50]} "
                 f"(atual: {tarefas_df.loc[tarefas_df['id'] == x, 'estado'].values[0]})"
             ),
+            key=f'{form_key}_tarefa',
         )
-        estado_atual = str(tarefas_df.loc[tarefas_df['id'] == tarefa_id_m, 'estado'].values[0])
-        idx_estado = estados_validos.index(estado_atual) if estado_atual in estados_validos else 0
-        novo_estado_m = st.selectbox('Novo Estado', estados_validos, index=idx_estado)
+        novo_estado_m = st.selectbox('Novo Estado', estados_validos, key=f'{form_key}_estado')
         if st.form_submit_button('Atualizar Estado', type='primary'):
             ok, _, err = api_request(
                 'PATCH',
@@ -1196,32 +1195,7 @@ if '◷  Sprints & tarefas' in pages:
             if tarefas_m.empty:
                 st.info('Você não possui tarefas atribuídas para atualizar.')
             else:
-                estados_validos = ['nao_iniciada', 'em_andamento', 'concluida']
-                with st.form('form_membro_atualizar_tarefa'):
-                    tarefa_id_m = st.selectbox(
-                        'Selecione a tarefa',
-                        options=tarefas_m['id'].tolist(),
-                        format_func=lambda x: (
-                            f"[{x}] {tarefas_m.loc[tarefas_m['id'] == x, 'descricao'].values[0][:50]} "
-                            f"(atual: {tarefas_m.loc[tarefas_m['id'] == x, 'estado'].values[0]})"
-                        ),
-                    )
-                    estado_atual = str(tarefas_m.loc[tarefas_m['id'] == tarefa_id_m, 'estado'].values[0])
-                    idx_estado = estados_validos.index(estado_atual) if estado_atual in estados_validos else 0
-                    novo_estado_m = st.selectbox('Novo Estado', estados_validos, index=idx_estado)
-                    if st.form_submit_button('Atualizar Estado', type='primary'):
-                        ok, _, err = api_request(
-                            'PATCH',
-                            API_URL,
-                            f'/tarefas/{int(tarefa_id_m)}/estado',
-                            json_body={'estado': novo_estado_m},
-                        )
-                        if ok:
-                            st.success('Estado da tarefa atualizado com sucesso!')
-                            clear_api_caches()
-                            st.rerun()
-                        else:
-                            st.error(f'Erro ao atualizar estado da tarefa: {err}')
+                _render_form_estado_tarefa_membro(tarefas_m, 'form_membro_atualizar_tarefa')
 
 if '♧  Clientes & equipes' in pages:
     with pages['♧  Clientes & equipes']:
